@@ -1,0 +1,579 @@
+---
+title: "MSAC ML MODEL - XGBOOST"
+author: "ANDRIN MARIA MARTIN"
+date: "2026-10-10"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+# 1. PACKAGES
+library(tidyverse)
+library(lubridate)
+library(xgboost)
+```
+
+```{r}
+# 2. IMPORT DATA
+
+data_path <- "/Users/andrin/Desktop/MHDA_MONASH/MSAC/Final_vic_merged_dataset (2).csv"
+ 
+data_raw <- read_csv(
+  data_path,
+  show_col_types = FALSE
+)
+ 
+dim(data_raw)
+
+```
+
+```{r}
+# 3. DATETIME FORMAT AND CHRONOLOGICAL ORDER
+data_clean <- data_raw %>%
+  rename(solar_output_kw = `Rated_Power_Output for all suburbs in kW`) %>%
+  mutate(SETTLEMENTDATE = as_datetime(SETTLEMENTDATE)) %>%
+  arrange(SETTLEMENTDATE)
+ 
+# No duplicated timestamps
+sum(duplicated(data_clean$SETTLEMENTDATE))
+ 
+```
+
+```{r}
+# 4. DEMAND LAG FEATURES (1, 2, 24, 48, 168 hours)
+
+make_lag <- function(data, k) {
+  data %>%
+    transmute(
+      SETTLEMENTDATE = SETTLEMENTDATE + hours(k),
+      !!paste0("demand_lag_", k) := TOTALDEMAND
+    )
+}
+ 
+demand_lookup <- data_clean %>% select(SETTLEMENTDATE, TOTALDEMAND)
+ 
+for (k in c(1, 2, 24, 48, 168)) {
+  data_clean <- data_clean %>%
+    left_join(make_lag(demand_lookup, k), by = "SETTLEMENTDATE")
+}
+ 
+sum(duplicated(data_clean$SETTLEMENTDATE))   # must still be 0
+ 
+ 
+```
+
+```{r}
+# 5. FEATURE SETS
+
+# Rainfall predictors = the variables under test
+rain_features <- c(
+  "precipitation",
+  "rain_flag",
+  "log_precipitation"
+)
+ 
+# Historical demand predictors
+lag_features <- c(
+  "demand_lag_1",
+  "demand_lag_2",
+  "demand_lag_24",
+  "demand_lag_48",
+  "demand_lag_168"
+)
+ 
+# Solar, other weather and calendar predictors
+base_features <- c(
+  "solar_output_kw",          # Rated_Power_Output for all suburbs in kW
+  "hour_nem",
+  "month",
+  "dayofweek",
+  "temperature_2m",
+  "apparent_temperature",
+  "relative_humidity_2m",
+  "dew_point_2m",
+  "cloud_cover",
+  "wind_speed_10m",
+  "shortwave_radiation",
+  "year",
+  "weekend"
+)
+ 
+# Full Random Forest feature list (21 features)
+features_with_rain    <- c(base_features, rain_features, lag_features)
+features_without_rain <- c(base_features, lag_features)
+ 
+length(features_with_rain)      # 21
+length(features_without_rain)   # 18
+ 
+# The only difference between the two models is rainfall
+setdiff(features_with_rain, features_without_rain)
+```
+
+```{r}
+# 6. MODELLING DATASET (2011 - 2026)
+
+model_data <- data_clean %>%
+  filter(year >= 2011, year <= 2026) %>%
+  select(SETTLEMENTDATE, TOTALDEMAND, rain_category,
+         all_of(features_with_rain)) %>%
+  drop_na(TOTALDEMAND, all_of(features_with_rain)) %>%
+  arrange(SETTLEMENTDATE)
+ 
+dim(model_data)
+ 
+# Confirm no sin / cos features are present
+any(str_detect(names(model_data), "_sin$|_cos$"))   # must be FALSE
+ 
+# Missing values in the modelling data
+sum(is.na(model_data %>% select(all_of(features_with_rain), TOTALDEMAND)))
+ 
+```
+
+```{r}
+# 7. CHRONOLOGICAL TRAIN / TEST SPLIT
+
+train_data <- model_data %>% filter(year >= 2011, year <= 2024)
+test_data  <- model_data %>% filter(year >= 2025, year <= 2026)
+ 
+split_summary <- tibble(
+  Dataset = c("Training (2011-2024)", "Testing (2025-2026)"),
+  N = c(nrow(train_data), nrow(test_data)),
+  Start_UTC = c(min(train_data$SETTLEMENTDATE), min(test_data$SETTLEMENTDATE)),
+  End_UTC   = c(max(train_data$SETTLEMENTDATE), max(test_data$SETTLEMENTDATE)),
+  Share_percent = round(c(nrow(train_data), nrow(test_data)) /
+                          nrow(model_data) * 100, 1)
+)
+ 
+split_summary
+ 
+# No temporal leakage
+max(train_data$SETTLEMENTDATE) < min(test_data$SETTLEMENTDATE)
+ 
+y_train <- train_data$TOTALDEMAND
+y_test  <- test_data$TOTALDEMAND
+ 
+```
+
+```{r}
+# 8. HELPER FUNCTIONS
+
+# All RF features are numeric, so no dummy coding is needed
+make_x_matrix <- function(data, features) {
+  x <- as.matrix(data[, features])
+  stopifnot(!anyNA(x))
+  x
+}
+ 
+# MSE  = mean squared error (MW^2)
+# RMSE = root mean squared error (MW)
+# MAE  = mean absolute error (MW)
+# MAPE = mean absolute percentage error (%)
+# R2   = coefficient of determination
+calculate_metrics <- function(actual, predicted) {
+  errors <- actual - predicted
+  MSE  <- mean(errors^2)
+  tibble(
+    MSE  = MSE,
+    RMSE = sqrt(MSE),
+    MAE  = mean(abs(errors)),
+    MAPE = mean(abs(errors / actual)) * 100,
+    R_squared = 1 - sum(errors^2) / sum((actual - mean(actual))^2)
+  )
+}
+ 
+# Evaluation log (works with old and new xgboost versions)
+get_eval_log <- function(model) {
+  log <- attributes(model)$evaluation_log
+  if (is.null(log)) log <- model$evaluation_log
+  as.data.frame(log)
+}
+ 
+round_metrics <- function(df) {
+  df %>%
+    mutate(across(c(MSE, RMSE, MAE), ~ round(.x, 2)),
+           MAPE = round(MAPE, 3),
+           R_squared = round(R_squared, 4))
+}
+ 
+```
+
+```{r}
+# 9. XGBOOST PARAMETERS
+
+params <- list(
+  objective = "reg:squarederror",
+  eval_metric = "rmse",
+  eta = 0.05,
+  max_depth = 8,
+  min_child_weight = 5,
+  subsample = 0.8,
+  colsample_bytree = 0.8
+)
+ 
+```
+
+```{r}
+# 10. MODEL-FITTING FUNCTION
+ 
+fit_xgb_model <- function(features, model_name) {
+ 
+  # Step 1: choose number of rounds
+  inner_train <- train_data %>% filter(year <= 2023)
+  inner_valid <- train_data %>% filter(year == 2024)
+ 
+  d_inner_train <- xgb.DMatrix(make_x_matrix(inner_train, features),
+                               label = inner_train$TOTALDEMAND)
+  d_inner_valid <- xgb.DMatrix(make_x_matrix(inner_valid, features),
+                               label = inner_valid$TOTALDEMAND)
+ 
+  set.seed(123)
+  tuning_model <- xgb.train(
+    params = params,
+    data = d_inner_train,
+    nrounds = 2000,
+    evals = list(train = d_inner_train, validation = d_inner_valid),
+    early_stopping_rounds = 50,
+    print_every_n = 100,
+    verbose = 1
+  )
+ 
+  best_nrounds <- which.min(get_eval_log(tuning_model)$validation_rmse)
+  cat("\n", model_name, ": best number of rounds =", best_nrounds, "\n\n")
+ 
+  # Step 2: refit on 2011-2024
+  dtrain <- xgb.DMatrix(make_x_matrix(train_data, features), label = y_train)
+  dtest  <- xgb.DMatrix(make_x_matrix(test_data,  features), label = y_test)
+ 
+  set.seed(123)
+  final_model <- xgb.train(
+    params = params,
+    data = dtrain,
+    nrounds = best_nrounds,
+    verbose = 0
+  )
+ 
+  # Step 3: predictions
+  pred_train <- predict(final_model, dtrain)
+  pred_test  <- predict(final_model, dtest)
+ 
+  metrics <- bind_rows(
+    calculate_metrics(y_train, pred_train) %>% mutate(Dataset = "Training (2011-2024)"),
+    calculate_metrics(y_test,  pred_test)  %>% mutate(Dataset = "Testing (2025-2026)")
+  ) %>%
+    mutate(Model = model_name) %>%
+    select(Model, Dataset, MSE, RMSE, MAE, MAPE, R_squared)
+ 
+  list(
+    model = final_model,
+    best_nrounds = best_nrounds,
+    features = features,
+    pred_train = pred_train,
+    pred_test = pred_test,
+    metrics = metrics
+  )
+}
+
+```
+
+```{r}
+# 11. PRIMARY MODELS (all RF features, with vs without rainfall)
+
+xgb_rain    <- fit_xgb_model(features_with_rain,    "XGBoost with rainfall")
+xgb_no_rain <- fit_xgb_model(features_without_rain, "XGBoost without rainfall")
+ 
+```
+
+```{r}
+# 12. TRAINING AND TESTING RESULTS: MSE, RMSE, MAE, MAPE, R2
+
+primary_results <- bind_rows(xgb_rain$metrics, xgb_no_rain$metrics) %>%
+  round_metrics()
+ 
+primary_results
+ 
+```
+
+```{r}
+# 13. OVERFITTING CHECK (training vs testing gap)
+overfit_check <- primary_results %>%
+  select(Model, Dataset, RMSE, R_squared) %>%
+  mutate(Dataset = if_else(str_detect(Dataset, "Training"), "Train", "Test")) %>%
+  pivot_wider(names_from = Dataset, values_from = c(RMSE, R_squared)) %>%
+  mutate(RMSE_gap_MW = RMSE_Test - RMSE_Train,
+         R2_gap = R_squared_Train - R_squared_Test)
+ 
+overfit_check
+```
+
+```{r}
+# 14. RESEARCH QUESTION: RAINFALL'S INCREMENTAL VALUE (TEST SET)
+test_rain    <- xgb_rain$metrics    %>% filter(str_detect(Dataset, "Testing"))
+test_no_rain <- xgb_no_rain$metrics %>% filter(str_detect(Dataset, "Testing"))
+ 
+rainfall_contribution_primary <- tibble(
+  Metric = c("MSE", "RMSE (MW)", "MAE (MW)", "MAPE (%)", "R2"),
+  Without_rainfall = c(test_no_rain$MSE, test_no_rain$RMSE, test_no_rain$MAE,
+                       test_no_rain$MAPE, test_no_rain$R_squared),
+  With_rainfall    = c(test_rain$MSE, test_rain$RMSE, test_rain$MAE,
+                       test_rain$MAPE, test_rain$R_squared)
+) %>%
+  mutate(
+    Improvement_from_rainfall = if_else(Metric == "R2",
+                                        With_rainfall - Without_rainfall,
+                                        Without_rainfall - With_rainfall),
+    Improvement_percent = if_else(Metric == "R2", NA_real_,
+                                  Improvement_from_rainfall / Without_rainfall * 100)
+  )
+ 
+rainfall_contribution_primary
+ 
+```
+
+```{r}
+# 15. DIEBOLD-MARIANO TEST (is the difference real?)
+
+dm_test_hac <- function(error_model_1, error_model_2, max_lag = 24) {
+  d <- error_model_1^2 - error_model_2^2
+  n <- length(d)
+  d_bar <- mean(d)
+  d_c <- d - d_bar
+  long_run_var <- sum(d_c^2) / n
+  for (k in 1:max_lag) {
+    gamma_k <- sum(d_c[(k + 1):n] * d_c[1:(n - k)]) / n
+    long_run_var <- long_run_var + 2 * (1 - k / (max_lag + 1)) * gamma_k
+  }
+  dm_stat <- d_bar / sqrt(long_run_var / n)
+  tibble(Mean_loss_difference = d_bar,
+         DM_statistic = dm_stat,
+         p_value = 2 * pnorm(-abs(dm_stat)))
+}
+ 
+error_test_no_rain <- y_test - xgb_no_rain$pred_test
+error_test_rain    <- y_test - xgb_rain$pred_test
+ 
+dm_primary <- dm_test_hac(error_test_no_rain, error_test_rain)
+dm_primary
+ 
+```
+
+```{r}
+# 16. NAIVE BENCHMARKS (TEST PERIOD)
+
+benchmark_comparison <- bind_rows(
+  calculate_metrics(y_test, test_data$demand_lag_24)  %>% mutate(Model = "Naive 24-hour persistence"),
+  calculate_metrics(y_test, test_data$demand_lag_168) %>% mutate(Model = "Naive 168-hour persistence"),
+  test_no_rain %>% select(-Model, -Dataset) %>% mutate(Model = "XGBoost without rainfall"),
+  test_rain    %>% select(-Model, -Dataset) %>% mutate(Model = "XGBoost with rainfall")
+) %>%
+  select(Model, MSE, RMSE, MAE, MAPE, R_squared) %>%
+  round_metrics()
+ 
+benchmark_comparison
+```
+
+```{r}
+# 17. TEST PERFORMANCE BY YEAR (2025 vs 2026)
+
+test_results <- tibble(
+  SETTLEMENTDATE = test_data$SETTLEMENTDATE,
+  Year = test_data$year,
+  rain_flag = test_data$rain_flag,
+  rain_category = factor(test_data$rain_category,
+                         levels = c("No rain", "Light rain",
+                                    "Moderate rain", "Heavy rain")),
+  Actual = y_test,
+  Predicted_with_rain = xgb_rain$pred_test,
+  Predicted_without_rain = xgb_no_rain$pred_test
+)
+ 
+yearly_performance <- test_results %>%
+  group_by(Year) %>%
+  summarise(
+    N = n(),
+    MSE_with_rain     = mean((Actual - Predicted_with_rain)^2),
+    MSE_without_rain  = mean((Actual - Predicted_without_rain)^2),
+    RMSE_with_rain    = sqrt(MSE_with_rain),
+    RMSE_without_rain = sqrt(MSE_without_rain),
+    R2_with_rain      = 1 - sum((Actual - Predicted_with_rain)^2) /
+                            sum((Actual - mean(Actual))^2),
+    R2_without_rain   = 1 - sum((Actual - Predicted_without_rain)^2) /
+                            sum((Actual - mean(Actual))^2),
+    .groups = "drop"
+  ) %>%
+  mutate(RMSE_rain_improvement = RMSE_without_rain - RMSE_with_rain)
+ 
+yearly_performance
+ 
+```
+
+```{r}
+# 18. TEST ERROR: RAINY vs DRY HOURS AND BY RAIN CATEGORY
+error_by_rain_flag <- test_results %>%
+  mutate(Condition = if_else(rain_flag == 1, "Rainy hours", "Dry hours")) %>%
+  group_by(Condition) %>%
+  summarise(
+    N = n(),
+    RMSE_with_rain    = sqrt(mean((Actual - Predicted_with_rain)^2)),
+    RMSE_without_rain = sqrt(mean((Actual - Predicted_without_rain)^2)),
+    MAE_with_rain     = mean(abs(Actual - Predicted_with_rain)),
+    MAE_without_rain  = mean(abs(Actual - Predicted_without_rain)),
+    .groups = "drop"
+  ) %>%
+  mutate(RMSE_rain_improvement = RMSE_without_rain - RMSE_with_rain)
+ 
+error_by_rain_flag
+ 
+error_by_rain_category <- test_results %>%
+  group_by(rain_category, .drop = FALSE) %>%
+  summarise(
+    N = n(),
+    RMSE_with_rain    = sqrt(mean((Actual - Predicted_with_rain)^2)),
+    RMSE_without_rain = sqrt(mean((Actual - Predicted_without_rain)^2)),
+    .groups = "drop"
+  ) %>%
+  mutate(RMSE_rain_improvement = RMSE_without_rain - RMSE_with_rain)
+ 
+error_by_rain_category
+ 
+rainy_idx <- test_results$rain_flag == 1
+dm_rainy_hours <- dm_test_hac(error_test_no_rain[rainy_idx],
+                              error_test_rain[rainy_idx])
+dm_rainy_hours
+```
+
+```{r}
+# 19. FEATURE IMPORTANCE
+importance_rain <- xgb.importance(
+  feature_names = xgb_rain$features,
+  model = xgb_rain$model
+)
+ 
+importance_rain
+ 
+xgb.plot.importance(importance_rain, top_n = 21,
+                    main = "Feature importance (Gain) - XGBoost with rainfall")
+ 
+rainfall_importance <- importance_rain %>%
+  as_tibble() %>%
+  filter(Feature %in% rain_features)
+ 
+rainfall_importance
+ 
+# Total share of model gain from rainfall features (%)
+sum(rainfall_importance$Gain) * 100
+ 
+```
+
+```{r}
+# 20. LAG-FREE SENSITIVITY ANALYSIS
+xgb_sens_rain    <- fit_xgb_model(c(base_features, rain_features),
+                                  "Lag-free XGBoost with rainfall")
+xgb_sens_no_rain <- fit_xgb_model(base_features,
+                                  "Lag-free XGBoost without rainfall")
+ 
+sensitivity_results <- bind_rows(xgb_sens_rain$metrics,
+                                 xgb_sens_no_rain$metrics) %>%
+  round_metrics()
+ 
+sensitivity_results
+ 
+dm_sensitivity <- dm_test_hac(y_test - xgb_sens_no_rain$pred_test,
+                              y_test - xgb_sens_rain$pred_test)
+dm_sensitivity
+ 
+```
+
+```{r}
+# 20b. ROBUSTNESS TO THE RANDOM SEED
+seed_check <- function(fit, seeds = c(1, 7, 42, 99, 2024)) {
+  dtrain <- xgb.DMatrix(make_x_matrix(train_data, fit$features), label = y_train)
+  dtest  <- xgb.DMatrix(make_x_matrix(test_data,  fit$features), label = y_test)
+  map_dbl(seeds, function(s) {
+    set.seed(s)
+    m <- xgb.train(params = params, data = dtrain,
+                   nrounds = fit$best_nrounds, verbose = 0)
+    sqrt(mean((y_test - predict(m, dtest))^2))
+  })
+}
+ 
+seed_robustness <- tibble(
+  Seed = c(1, 7, 42, 99, 2024),
+  RMSE_with_rain            = seed_check(xgb_rain),
+  RMSE_without_rain         = seed_check(xgb_no_rain),
+  Lagfree_RMSE_with_rain    = seed_check(xgb_sens_rain),
+  Lagfree_RMSE_without_rain = seed_check(xgb_sens_no_rain)
+) %>%
+  mutate(
+    Primary_rain_improvement = RMSE_without_rain - RMSE_with_rain,
+    Lagfree_rain_improvement = Lagfree_RMSE_without_rain - Lagfree_RMSE_with_rain
+  )
+ 
+seed_robustness
+ 
+# Summary across seeds (positive = rainfall helps)
+seed_robustness %>%
+  summarise(
+    Primary_mean_improvement = mean(Primary_rain_improvement),
+    Primary_seeds_rain_helps = sum(Primary_rain_improvement > 0),
+    Lagfree_mean_improvement = mean(Lagfree_rain_improvement),
+    Lagfree_seeds_rain_helps = sum(Lagfree_rain_improvement > 0)
+  )
+```
+
+```{r}
+# 21. FINAL RESULTS TABLES FOR THE REPORT
+# (a) Training and testing performance of all four models
+final_train_test_table <- bind_rows(primary_results, sensitivity_results)
+final_train_test_table
+ 
+# (b) Rainfall contribution on the 2025-2026 test set
+sens_test_rain    <- xgb_sens_rain$metrics    %>% filter(str_detect(Dataset, "Testing"))
+sens_test_no_rain <- xgb_sens_no_rain$metrics %>% filter(str_detect(Dataset, "Testing"))
+ 
+final_rainfall_contribution <- tibble(
+  Model_specification = c("Primary: demand lags included",
+                          "Sensitivity: demand lags excluded"),
+  MSE_without_rain  = c(test_no_rain$MSE,  sens_test_no_rain$MSE),
+  MSE_with_rain     = c(test_rain$MSE,     sens_test_rain$MSE),
+  RMSE_without_rain = c(test_no_rain$RMSE, sens_test_no_rain$RMSE),
+  RMSE_with_rain    = c(test_rain$RMSE,    sens_test_rain$RMSE),
+  R2_without_rain   = c(test_no_rain$R_squared, sens_test_no_rain$R_squared),
+  R2_with_rain      = c(test_rain$R_squared,    sens_test_rain$R_squared),
+  DM_p_value        = c(dm_primary$p_value, dm_sensitivity$p_value)
+) %>%
+  mutate(
+    RMSE_change_percent = (RMSE_without_rain - RMSE_with_rain) / RMSE_without_rain * 100,
+    R2_change = R2_with_rain - R2_without_rain
+  ) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 4)))
+ 
+final_rainfall_contribution
+ 
+```
+
+```{r}
+# 22. ACTUAL vs PREDICTED: FIRST 14 DAYS OF 2025
+
+
+test_results %>%
+  filter(SETTLEMENTDATE < min(SETTLEMENTDATE) + days(14)) %>%
+  select(SETTLEMENTDATE, Actual, Predicted_with_rain, Predicted_without_rain) %>%
+  pivot_longer(-SETTLEMENTDATE, names_to = "Series", values_to = "Demand") %>%
+  mutate(Series = case_when(
+    Series == "Predicted_with_rain"    ~ "XGBoost with rainfall",
+    Series == "Predicted_without_rain" ~ "XGBoost without rainfall",
+    TRUE                               ~ "Actual"
+  )) %>%
+  ggplot(aes(x = SETTLEMENTDATE, y = Demand, colour = Series)) +
+  geom_line(linewidth = 0.6) +
+  labs(title = "Actual vs Predicted Victorian Electricity Demand",
+       subtitle = "First 14 days of the 2025-2026 test period",
+       x = NULL, y = "Total electricity demand (MW)", colour = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+ 
+```
+
