@@ -70,3 +70,10 @@ Moreover, the hourly demand variable is not raw data. It was made from 5-minute 
 
 
 
+
+### LightGBM & MLP code (Ziqi Zhou)
+
+- `same_features_lag_comparison.ipynb`: the 1-hour-ahead comparison. It uses the same 16 features and the same split as the Random Forest notebook (train 2011–2024, test January 2025 – July 2026). LightGBM, the MLP and Random Forest are each fitted with and without the five demand lags (1, 2, 24, 48 and 168 hours earlier) and compared with naive forecasts. The notebook also computes permutation importance for LightGBM and the MLP.
+- `hourly_demand_variables.ipynb`: the day-ahead check, where all demand lags are at least 24 hours old. Five feature groups (calendar, temperature, other weather, lagged demand and rooftop solar) are tested by adding them one at a time and by leaving out one group at a time, with both LightGBM and the MLP. It also makes the EDA figures (daily demand profile, U-shaped temperature response and correlations).
+
+Both notebooks read `Final_vic_merged_dataset.csv`, which is unzipped from `Final_vic_merged_dataset.zip`, and need `pandas`, `scikit-learn`, `lightgbm`, `torch`, `holidays` and `matplotlib`. Seeds: LightGBM 42, MLP 0.
