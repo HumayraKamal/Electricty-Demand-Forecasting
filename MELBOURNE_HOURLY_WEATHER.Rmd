@@ -1,0 +1,1294 @@
+---
+title: "MSAC RESEARCH PROGRAM: Melbourne Weather Data - Cleaning, Feature Engineering & EDA"
+author: "ANDRIN MARIA MARTIN"
+date: "2026-08-25"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+# 1. PACKAGES 
+
+library(tidyverse)
+library(lubridate)
+library(janitor)
+library(skimr)
+library(scales)
+
+```
+
+```{r}
+# 2. IMPORT DATA 
+
+weather_raw <- read_csv("/Users/andrin/Desktop/MHDA_MONASH/MSAC/melbourne_hourly_weather_2000_2026.csv")
+```
+
+```{r}
+ # Basic inspection
+dim(weather_raw)
+names(weather_raw)
+glimpse(weather_raw)
+summary(weather_raw)
+```
+
+```{r}
+# 3. INITIAL DATA QUALITY CHECK 
+
+# Missing values
+colSums(is.na(weather_raw))
+
+# Duplicate rows
+sum(duplicated(weather_raw))
+
+# Check important variable ranges
+summary(weather_raw$temperature_2m)
+summary(weather_raw$precipitation)
+summary(weather_raw$relative_humidity_2m)
+summary(weather_raw$wind_speed_10m)
+summary(weather_raw$cloud_cover)
+summary(weather_raw$shortwave_radiation)
+
+```
+
+```{r}
+# 4. CLEAN DATA 
+
+# Timestamps are already correctly imported as datetime objects,so they should NOT be parsed again.
+
+weather_clean <- weather_raw %>%
+  clean_names() %>%
+  distinct()
+
+# Check dimensions after cleaning
+dim(weather_clean)
+
+# Check missing values
+colSums(is.na(weather_clean))
+
+# Check duplicates
+sum(duplicated(weather_clean))
+
+# Check time coverage
+range(weather_clean$time_utc)
+range(weather_clean$date_nem)
+```
+
+```{r}
+# 5. CHECK FOR IMPOSSIBLE VALUES / INVALID VALUES
+
+# Count invalid observations BEFORE filtering
+weather_clean %>%
+  summarise(
+    invalid_humidity =
+      sum(relative_humidity_2m < 0 |
+            relative_humidity_2m > 100),
+
+    invalid_precipitation =
+      sum(precipitation < 0),
+
+    invalid_cloud_cover =
+      sum(cloud_cover < 0 |
+            cloud_cover > 100),
+
+    invalid_wind_speed =
+      sum(wind_speed_10m < 0)
+  )
+
+# Retain only physically valid observations
+weather_clean <- weather_clean %>%
+  filter(
+    relative_humidity_2m >= 0,
+    relative_humidity_2m <= 100,
+    precipitation >= 0,
+    cloud_cover >= 0,
+    cloud_cover <= 100,
+    wind_speed_10m >= 0
+  )
+
+# Confirm no observations were unexpectedly removed
+dim(weather_clean)
+```
+
+```{r}
+# 6. FEATURE ENGINEERING 
+
+weather_clean <- weather_clean %>%
+  mutate(
+
+    # Year
+    year = year(date_nem),
+
+    # Month label
+    month_name = factor(
+      month.abb[month],
+      levels = month.abb
+    ),
+
+    # Day of week
+    weekday = factor(
+      dayofweek,
+      levels = 0:6,
+      labels = c(
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday"
+      )
+    ),
+
+    # Weekend indicator
+    weekend = if_else(
+      weekday %in% c("Saturday", "Sunday"),
+      1L,
+      0L
+    ),
+
+    # Australian seasons
+    season = case_when(
+      month %in% c(12, 1, 2) ~ "Summer",
+      month %in% c(3, 4, 5) ~ "Autumn",
+      month %in% c(6, 7, 8) ~ "Winter",
+      month %in% c(9, 10, 11) ~ "Spring"
+    ),
+
+    season = factor(
+      season,
+      levels = c(
+        "Summer",
+        "Autumn",
+        "Winter",
+        "Spring"
+      )
+    ),
+
+    # Rain occurrence
+    rain_flag = if_else(
+      precipitation > 0,
+      1L,
+      0L
+    ),
+
+    # Study-defined rainfall categories
+    rain_category = case_when(
+      precipitation == 0 ~ "No rain",
+      precipitation > 0 &
+        precipitation < 1 ~ "Light rain",
+      precipitation >= 1 &
+        precipitation < 5 ~ "Moderate rain",
+      precipitation >= 5 ~ "Heavy rain"
+    ),
+
+    rain_category = factor(
+      rain_category,
+      levels = c(
+        "No rain",
+        "Light rain",
+        "Moderate rain",
+        "Heavy rain"
+      )
+    ),
+
+    # Temperature categories
+    temperature_category = case_when(
+      temperature_2m < 10 ~ "Cold",
+      temperature_2m >= 10 &
+        temperature_2m < 20 ~ "Mild",
+      temperature_2m >= 20 &
+        temperature_2m < 30 ~ "Warm",
+      temperature_2m >= 30 ~ "Hot"
+    ),
+
+    temperature_category = factor(
+      temperature_category,
+      levels = c(
+        "Cold",
+        "Mild",
+        "Warm",
+        "Hot"
+      )
+    ),
+
+    # Time of day
+    time_of_day = case_when(
+      hour_nem >= 0 &
+        hour_nem < 6 ~ "Night",
+
+      hour_nem >= 6 &
+        hour_nem < 12 ~ "Morning",
+
+      hour_nem >= 12 &
+        hour_nem < 18 ~ "Afternoon",
+
+      TRUE ~ "Evening"
+    ),
+
+    time_of_day = factor(
+      time_of_day,
+      levels = c(
+        "Night",
+        "Morning",
+        "Afternoon",
+        "Evening"
+      )
+    ),
+
+    # transformation for later modelling
+    log_precipitation = log1p(precipitation)
+  )
+
+```
+
+```{r}
+# 7. FINAL DATA QUALITY CHECK
+
+dim(weather_clean)
+
+colSums(is.na(weather_clean))
+
+sum(duplicated(weather_clean))
+
+summary(weather_clean)
+
+table(weather_clean$season)
+
+table(weather_clean$rain_category)
+
+table(weather_clean$temperature_category)
+
+table(weather_clean$time_of_day)
+
+```
+
+```{r}
+# 8. DESCRIPTIVE STATISTICS
+
+descriptive_summary <- weather_clean %>%
+  summarise(
+
+    observations = n(),
+
+    mean_temperature =
+      mean(temperature_2m),
+
+    median_temperature =
+      median(temperature_2m),
+
+    sd_temperature =
+      sd(temperature_2m),
+
+    iqr_temperature =
+      IQR(temperature_2m),
+
+    min_temperature =
+      min(temperature_2m),
+
+    max_temperature =
+      max(temperature_2m),
+
+    mean_precipitation =
+      mean(precipitation),
+
+    median_precipitation =
+      median(precipitation),
+
+    max_precipitation =
+      max(precipitation),
+
+    rainy_hours =
+      sum(rain_flag),
+
+    percent_rainy =
+      mean(rain_flag) * 100,
+
+    mean_humidity =
+      mean(relative_humidity_2m),
+
+    mean_wind_speed =
+      mean(wind_speed_10m)
+  )
+
+descriptive_summary
+
+```
+
+```{r}
+# 9. OUTLIER INVESTIGATION
+
+# Temperature Boxplot
+# -------------------------
+
+p_outlier_temp <- ggplot(
+  weather_clean,
+  aes(y = temperature_2m)
+) +
+  geom_boxplot() +
+  labs(
+    title = "Boxplot of Hourly Temperature",
+    y = "Temperature (°C)",
+    x = NULL
+  ) +
+  theme_minimal()
+
+p_outlier_temp
+```
+
+```{r}
+# Rainfall Boxplot
+
+p_outlier_rain <- ggplot(
+  weather_clean,
+  aes(y = precipitation)
+) +
+  geom_boxplot() +
+  labs(
+    title = "Boxplot of Hourly Precipitation",
+    y = "Precipitation (mm/hour)",
+    x = NULL
+  ) +
+  theme_minimal()
+
+p_outlier_rain
+```
+
+```{r}
+# Temperature IQR Rule
+
+Q1_temp <- quantile(
+  weather_clean$temperature_2m,
+  0.25
+)
+
+Q3_temp <- quantile(
+  weather_clean$temperature_2m,
+  0.75
+)
+
+IQR_temp <- IQR(
+  weather_clean$temperature_2m
+)
+
+lower_temp <- Q1_temp - 1.5 * IQR_temp
+upper_temp <- Q3_temp + 1.5 * IQR_temp
+
+temperature_outliers <- weather_clean %>%
+  filter(
+    temperature_2m < lower_temp |
+      temperature_2m > upper_temp
+  )
+
+temperature_outliers %>%
+  summarise(
+    n_potential_outliers = n(),
+    minimum = min(temperature_2m),
+    maximum = max(temperature_2m)
+  )
+```
+Important: Potential temperature outliers are retained because extreme temperatures are meteorologically plausible and relevant to electricity-demand research.
+
+# EDA 
+
+```{r}
+# 10. EDA - TEMPERATURE DISTRIBUTION
+
+p1 <- ggplot(
+  weather_clean,
+  aes(x = temperature_2m)
+) +
+  geom_histogram(
+    bins = 50,
+    fill = "steelblue",
+    colour = "white"
+  ) +
+  labs(
+    title =
+      "Distribution of Hourly Temperature in Melbourne",
+    x = "Temperature (°C)",
+    y = "Number of hourly observations"
+  ) +
+  theme_minimal()
+
+p1
+```
+
+```{r}
+# 11. EDA - RAINFALL DISTRIBUTION
+
+p2 <- weather_clean %>%
+  filter(
+    precipitation > 0
+  ) %>%
+  ggplot(
+    aes(x = precipitation)
+  ) +
+  geom_histogram(
+    bins = 50,
+    fill = "steelblue",
+    colour = "white"
+  ) +
+  labs(
+    title =
+      "Distribution of Hourly Rainfall in Melbourne",
+    subtitle =
+      "Hours with precipitation > 0 mm",
+    x = "Hourly precipitation (mm)",
+    y = "Number of observations"
+  ) +
+  theme_minimal()
+
+p2
+```
+
+```{r}
+# 12. EDA - RAINFALL CATEGORY FREQUENCY
+
+p3 <- ggplot(
+  weather_clean,
+  aes(x = rain_category)
+) +
+  geom_bar(
+    fill = "steelblue"
+  ) +
+  labs(
+    title =
+      "Frequency of Rainfall Categories",
+    x = "Rainfall category",
+    y = "Number of hourly observations"
+  ) +
+  theme_minimal()
+
+p3
+```
+
+```{r}
+# 13. EDA - TEMPERATURE BY SEASON
+
+p4 <- ggplot(
+  weather_clean,
+  aes(
+    x = season,
+    y = temperature_2m
+  )
+) +
+  geom_boxplot(
+    fill = "steelblue"
+  ) +
+  labs(
+    title =
+      "Hourly Temperature by Season",
+    x = "Season",
+    y = "Temperature (°C)"
+  ) +
+  theme_minimal()
+
+p4
+```
+
+```{r}
+# 14. EDA - RAINFALL BY SEASON
+
+rain_by_season <- weather_clean %>%
+  group_by(season) %>%
+  summarise(
+
+    mean_precipitation =
+      mean(precipitation),
+
+    median_precipitation =
+      median(precipitation),
+
+    rainy_hours =
+      sum(rain_flag),
+
+    percent_rainy =
+      mean(rain_flag) * 100,
+
+    .groups = "drop"
+  )
+
+rain_by_season
+
+
+p5 <- ggplot(
+  rain_by_season,
+  aes(
+    x = season,
+    y = mean_precipitation
+  )
+) +
+  geom_col(
+    fill = "steelblue"
+  ) +
+  labs(
+    title =
+      "Mean Hourly Rainfall by Season",
+    x = "Season",
+    y = "Mean precipitation (mm/hour)"
+  ) +
+  theme_minimal()
+
+p5
+```
+
+
+```{r}
+# 15. MONTHLY WEATHER PATTERNS
+
+monthly_weather <- weather_clean %>%
+  group_by(
+    month,
+    month_name
+  ) %>%
+  summarise(
+
+    mean_temperature =
+      mean(temperature_2m),
+
+    mean_precipitation =
+      mean(precipitation),
+
+    percent_rainy =
+      mean(rain_flag) * 100,
+
+    mean_humidity =
+      mean(relative_humidity_2m),
+
+    mean_wind_speed =
+      mean(wind_speed_10m),
+
+    .groups = "drop"
+  )
+```
+
+```{r}
+# Monthly Temperature
+
+p6 <- ggplot(
+  monthly_weather,
+  aes(
+    x = month_name,
+    y = mean_temperature,
+    group = 1
+  )
+) +
+  geom_line(
+    linewidth = 1
+  ) +
+  geom_point(
+    size = 2
+  ) +
+  labs(
+    title =
+      "Mean Temperature by Month",
+    x = "Month",
+    y = "Mean temperature (°C)"
+  ) +
+  theme_minimal()
+
+p6
+```
+
+```{r}
+# Monthly Rainfall
+
+p7 <- ggplot(
+  monthly_weather,
+  aes(
+    x = month_name,
+    y = mean_precipitation,
+    group = 1
+  )
+) +
+  geom_line(
+    linewidth = 1
+  ) +
+  geom_point(
+    size = 2
+  ) +
+  labs(
+    title =
+      "Mean Hourly Rainfall by Month",
+    x = "Month",
+    y = "Mean precipitation (mm/hour)"
+  ) +
+  theme_minimal()
+
+p7
+```
+
+```{r}
+# 16. CORRELATION ANALYSIS
+
+weather_numeric <- weather_clean %>%
+  select(
+    temperature_2m,
+    apparent_temperature,
+    relative_humidity_2m,
+    dew_point_2m,
+    precipitation,
+    cloud_cover,
+    wind_speed_10m,
+    shortwave_radiation
+  )
+
+cor_matrix <- cor(
+  weather_numeric,
+  use = "complete.obs"
+)
+
+round(
+  cor_matrix,
+  2
+)
+```
+
+
+
+
+```{r}
+# Convert correlation matrix for plotting
+
+cor_df <- as.data.frame(
+  as.table(cor_matrix)
+)
+
+
+p8 <- ggplot(
+  cor_df,
+  aes(
+    x = Var1,
+    y = Var2,
+    fill = Freq
+  )
+) +
+  geom_tile() +
+  geom_text(
+    aes(
+      label = round(Freq, 2)
+    ),
+    size = 3
+  ) +
+  labs(
+    title =
+      "Correlation Matrix of Melbourne Weather Variables",
+    x = NULL,
+    y = NULL,
+    fill = "Correlation"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x =
+      element_text(
+        angle = 45,
+        hjust = 1
+      )
+  )
+
+p8
+```
+
+```{r}
+# 17. LONG-TERM WEATHER TRENDS
+
+annual_weather_hourly <- weather_clean %>%
+  group_by(year) %>%
+  summarise(
+
+    mean_temperature =
+      mean(temperature_2m),
+
+    total_precipitation =
+      sum(precipitation),
+
+    rainy_hours =
+      sum(rain_flag),
+
+    .groups = "drop"
+  )
+```
+
+```{r}
+# Annual Mean Temperature
+
+p_temp_trend <- ggplot(
+  annual_weather_hourly,
+  aes(
+    x = year,
+    y = mean_temperature
+  )
+) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title =
+      "Annual Mean Temperature in Melbourne",
+    x = "Year",
+    y = "Mean temperature (°C)"
+  ) +
+  theme_minimal()
+
+p_temp_trend
+```
+
+```{r}
+# Complete Years for Rainfall
+
+annual_weather_complete <- annual_weather_hourly %>%
+  filter(
+    year <= 2025
+  )
+
+
+p_rain_trend <- ggplot(
+  annual_weather_complete,
+  aes(
+    x = year,
+    y = total_precipitation
+  )
+) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title =
+      "Annual Total Precipitation in Melbourne",
+    subtitle =
+      "Complete years: 2000–2025",
+    x = "Year",
+    y = "Total precipitation (mm)"
+  ) +
+  theme_minimal()
+
+p_rain_trend
+```
+
+```{r}
+# 18. CHECK DAILY DATA COMPLETENESS
+
+daily_completeness <- weather_clean %>%
+  count(
+    date_nem,
+    name = "hours_available"
+  )
+
+# Number of hours represented per NEM date
+table(
+  daily_completeness$hours_available
+)
+
+# Identify incomplete days
+incomplete_days <- daily_completeness %>%
+  filter(
+    hours_available != 24
+  )
+
+incomplete_days
+
+
+# Keep complete 24-hour days only
+complete_dates <- daily_completeness %>%
+  filter(
+    hours_available == 24
+  ) %>%
+  pull(date_nem)
+```
+
+```{r}
+# 19. CREATE DAILY WEATHER DATASET
+
+weather_daily <- weather_clean %>%
+  filter(
+    date_nem %in% complete_dates
+  ) %>%
+  group_by(date_nem) %>%
+  summarise(
+
+    mean_temperature =
+      mean(temperature_2m),
+
+    min_temperature =
+      min(temperature_2m),
+
+    max_temperature =
+      max(temperature_2m),
+
+    mean_apparent_temperature =
+      mean(apparent_temperature),
+
+    total_precipitation =
+      sum(precipitation),
+
+    max_hourly_precipitation =
+      max(precipitation),
+
+    rainy_hours =
+      sum(precipitation > 0),
+
+    mean_humidity =
+      mean(relative_humidity_2m),
+
+    mean_dew_point =
+      mean(dew_point_2m),
+
+    mean_wind_speed =
+      mean(wind_speed_10m),
+
+    mean_cloud_cover =
+      mean(cloud_cover),
+
+    total_shortwave_radiation =
+      sum(shortwave_radiation),
+
+    .groups = "drop"
+  )
+```
+
+```{r}
+# 20. DAILY FEATURE ENGINEERING
+
+weather_daily <- weather_daily %>%
+  mutate(
+
+    rainy_day =
+      if_else(
+        total_precipitation > 0,
+        1L,
+        0L
+      ),
+
+    heavy_rain_day =
+      if_else(
+        total_precipitation >= 10,
+        1L,
+        0L
+      ),
+
+    log_total_precipitation =
+      log1p(total_precipitation),
+
+    year =
+      year(date_nem),
+
+    month =
+      month(date_nem),
+
+    month_name = factor(
+      month.abb[month],
+      levels = month.abb
+    ),
+
+    weekday =
+      wday(
+        date_nem,
+        label = TRUE,
+        week_start = 1
+      ),
+
+    weekend =
+      if_else(
+        weekday %in% c(
+          "Sat",
+          "Sun"
+        ),
+        1L,
+        0L
+      ),
+
+    season =
+      case_when(
+        month %in% c(12, 1, 2) ~ "Summer",
+        month %in% c(3, 4, 5) ~ "Autumn",
+        month %in% c(6, 7, 8) ~ "Winter",
+        TRUE ~ "Spring"
+      ),
+
+    season = factor(
+      season,
+      levels = c(
+        "Summer",
+        "Autumn",
+        "Winter",
+        "Spring"
+      )
+    )
+  )
+
+# Inspect daily dataset
+glimpse(weather_daily)
+summary(weather_daily)
+```
+
+```{r}
+# 21. DAILY RAINFALL DISTRIBUTION
+
+p9 <- weather_daily %>%
+  filter(
+    total_precipitation > 0
+  ) %>%
+  ggplot(
+    aes(
+      x = total_precipitation
+    )
+  ) +
+  geom_histogram(
+    bins = 40,
+    fill = "steelblue",
+    colour = "white"
+  ) +
+  labs(
+    title =
+      "Distribution of Daily Rainfall in Melbourne",
+    x = "Daily precipitation (mm)",
+    y = "Number of days"
+  ) +
+  theme_minimal()
+
+p9
+```
+
+```{r}
+# 22. ANNUAL DAILY-BASED WEATHER SUMMARY
+
+annual_weather <- weather_daily %>%
+  group_by(year) %>%
+  summarise(
+
+    total_rainfall =
+      sum(total_precipitation),
+
+    mean_temperature =
+      mean(mean_temperature),
+
+    rainy_days =
+      sum(rainy_day),
+
+    .groups = "drop"
+  )
+
+
+annual_weather_complete <- annual_weather %>%
+  filter(
+    year <= 2025
+  )
+
+
+p10 <- ggplot(
+  annual_weather_complete,
+  aes(
+    x = year,
+    y = total_rainfall
+  )
+) +
+  geom_line(
+    linewidth = 0.8
+  ) +
+  geom_point(
+    size = 1
+  ) +
+  labs(
+    title =
+      "Annual Rainfall in Melbourne",
+    subtitle =
+      "Complete years: 2000–2025",
+    x = "Year",
+    y = "Total precipitation (mm)"
+  ) +
+  theme_minimal()
+
+p10
+```
+
+```{r}
+# 23. CHECK HOURLY MERGE KEY
+
+# date_nem + hour_nem should ideally identify
+# one hourly observation.
+
+merge_key_check <- weather_clean %>%
+  count(
+    date_nem,
+    hour_nem
+  ) %>%
+  filter(
+    n != 1
+  )
+
+merge_key_check
+
+# Ideally:
+# 0 problematic combinations
+```
+
+```{r}
+# 24. CREATE MERGE-READY HOURLY DATASET
+
+weather_merge <- weather_clean %>%
+  select(
+
+    time_nem,
+    date_nem,
+    hour_nem,
+
+    temperature_2m,
+    apparent_temperature,
+    relative_humidity_2m,
+    dew_point_2m,
+
+    precipitation,
+    log_precipitation,
+    rain_flag,
+    rain_category,
+
+    cloud_cover,
+    wind_speed_10m,
+    shortwave_radiation,
+
+    year,
+    month,
+    month_name,
+    weekday,
+    weekend,
+    season,
+    temperature_category,
+    time_of_day
+  )
+
+
+# Check merge-ready data
+glimpse(weather_merge)
+
+dim(weather_merge)
+
+colSums(is.na(weather_merge))
+```
+
+```{r}
+# 25. EXPORT DATA FILES
+
+# Full hourly cleaned + engineered data
+write_csv(
+  weather_clean,
+  "Andrin_weather_hourly_clean_featured.csv"
+)
+
+# Daily cleaned + engineered data
+write_csv(
+  weather_daily,
+  "Andrin_weather_daily_clean.csv"
+)
+
+# Hourly file specifically for demand merge
+write_csv(
+  weather_merge,
+  "Andrin_weather_merge_ready.csv"
+)
+
+# Monthly summary
+write_csv(
+  monthly_weather,
+  "Andrin_monthly_weather_summary.csv"
+)
+
+# Seasonal rainfall summary
+write_csv(
+  rain_by_season,
+  "Andrin_seasonal_rainfall_summary.csv"
+)
+
+# Descriptive statistics
+write_csv(
+  descriptive_summary,
+  "Andrin_weather_descriptive_summary.csv"
+)
+
+# Annual weather summary
+write_csv(
+  annual_weather_complete,
+  "Andrin_annual_weather_summary_2000_2025.csv"
+)
+
+```
+
+```{r}
+# 26. SAVE EDA PLOTS
+
+ggsave(
+  "EDA_01_temperature_distribution.png",
+  p1,
+  width = 8,
+  height = 5
+)
+
+ggsave(
+  "EDA_02_rainfall_distribution.png",
+  p2,
+  width = 8,
+  height = 5
+)
+
+ggsave(
+  "EDA_03_rain_categories.png",
+  p3,
+  width = 8,
+  height = 5
+)
+
+ggsave(
+  "EDA_04_temperature_by_season.png",
+  p4,
+  width = 8,
+  height = 5
+)
+
+ggsave(
+  "EDA_05_rainfall_by_season.png",
+  p5,
+  width = 8,
+  height = 5
+)
+
+ggsave(
+  "EDA_06_monthly_temperature.png",
+  p6,
+  width = 8,
+  height = 5
+)
+
+ggsave(
+  "EDA_07_monthly_rainfall.png",
+  p7,
+  width = 8,
+  height = 5
+)
+
+ggsave(
+  "EDA_08_weather_correlation_matrix.png",
+  p8,
+  width = 10,
+  height = 8
+)
+
+ggsave(
+  "EDA_09_daily_rainfall_distribution.png",
+  p9,
+  width = 8,
+  height = 5
+)
+
+ggsave(
+  "EDA_10_annual_rainfall_2000_2025.png",
+  p10,
+  width = 8,
+  height = 5
+)
+
+ggsave(
+  "EDA_11_temperature_outlier_boxplot.png",
+  p_outlier_temp,
+  width = 6,
+  height = 5
+)
+
+ggsave(
+  "EDA_12_precipitation_outlier_boxplot.png",
+  p_outlier_rain,
+  width = 6,
+  height = 5
+)
+
+ggsave(
+  "EDA_13_annual_temperature_trend.png",
+  p_temp_trend,
+  width = 8,
+  height = 5
+)
+
+ggsave(
+  "EDA_14_annual_precipitation_trend.png",
+  p_rain_trend,
+  width = 8,
+  height = 5
+)
+```
+
+
+```{r}
+# 27. FINAL SUMMARY FOR REPORT
+
+cat("\n=====================================\n")
+cat("FINAL WEATHER DATA SUMMARY\n")
+cat("=====================================\n")
+
+cat(
+  "Hourly observations:",
+  nrow(weather_clean),
+  "\n"
+)
+
+cat(
+  "Hourly variables:",
+  ncol(weather_clean),
+  "\n"
+)
+
+cat(
+  "Missing values:",
+  sum(is.na(weather_clean)),
+  "\n"
+)
+
+cat(
+  "Duplicate rows:",
+  sum(duplicated(weather_clean)),
+  "\n"
+)
+
+cat(
+  "Date range:",
+  as.character(min(weather_clean$date_nem)),
+  "to",
+  as.character(max(weather_clean$date_nem)),
+  "\n"
+)
+
+cat(
+  "Mean temperature:",
+  round(
+    mean(weather_clean$temperature_2m),
+    2
+  ),
+  "°C\n"
+)
+
+cat(
+  "Minimum temperature:",
+  min(weather_clean$temperature_2m),
+  "°C\n"
+)
+
+cat(
+  "Maximum temperature:",
+  max(weather_clean$temperature_2m),
+  "°C\n"
+)
+
+cat(
+  "Rainy-hour percentage:",
+  round(
+    mean(weather_clean$rain_flag) * 100,
+    2
+  ),
+  "%\n"
+)
+
+cat(
+  "Complete daily observations:",
+  nrow(weather_daily),
+  "\n"
+)
+```
+
