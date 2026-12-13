@@ -1,0 +1,400 @@
+---
+title: "Hourly Electricity Demand Forecasting with SVR"
+subtitle: "Victoria - feature comparison and time-series evaluation"
+format: html
+---
+# 1. Setup
+
+```{r}
+library(tidyverse)
+library(lubridate)
+library(e1071)
+
+set.seed(42)
+
+data_path <- "Final_vic_merged_dataset.csv"
+if (!file.exists(data_path)) {
+  stop("Cannot find Final_vic_merged_dataset.csv. Put the CSV in the same folder as this QMD file, or update data_path.")
+}
+
+data_new <- readr::read_csv(data_path, show_col_types = FALSE)
+
+cat("Original dataset dimensions:", nrow(data_new), "rows x", ncol(data_new), "columns\n")
+```
+
+# 2. Check the merged dataset
+
+```{r}
+names(data_new)
+glimpse(data_new)
+
+data_new %>%
+  summarise(
+    first_year = min(year, na.rm = TRUE),
+    last_year = max(year, na.rm = TRUE),
+    missing_demand = sum(is.na(TOTALDEMAND)),
+    missing_rooftop_solar = sum(is.na(`Rated_Power_Output for all suburbs in kW`))
+  )
+```
+
+## Rooftop solar coverage
+
+```{r}
+data_new %>%
+  group_by(year) %>%
+  summarise(
+    observations = n(),
+    pv_missing = sum(is.na(`Rated_Power_Output for all suburbs in kW`)),
+    pv_available = sum(!is.na(`Rated_Power_Output for all suburbs in kW`)),
+    .groups = "drop"
+  ) %>%
+  filter(year >= 2011) %>%
+  print(n = Inf)
+```
+
+# 3. Exploratory data analysis
+
+## Electricity demand over time
+
+```{r}
+ggplot(
+  data_new %>% filter(year >= 2011),
+  aes(x = as.POSIXct(time_utc, tz = "UTC"), y = TOTALDEMAND)
+) +
+  geom_line(alpha = 0.35) +
+  labs(
+    title = "Victorian Electricity Demand Over Time",
+    x = "Time",
+    y = "Electricity demand (MW)"
+  ) +
+  theme_minimal()
+```
+
+## Average demand by temperature
+
+```{r}
+temp_demand <- data_new %>%
+  filter(year >= 2011) %>%
+  mutate(temp_group = round(temperature_2m)) %>%
+  group_by(temp_group) %>%
+  summarise(mean_demand = mean(TOTALDEMAND, na.rm = TRUE), .groups = "drop")
+
+ggplot(temp_demand, aes(x = temp_group, y = mean_demand)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "Average Electricity Demand by Temperature",
+    x = "Temperature (°C)",
+    y = "Average electricity demand (MW)"
+  ) +
+  theme_minimal()
+```
+
+## Average demand by hour
+
+```{r}
+hour_demand <- data_new %>%
+  filter(year >= 2011) %>%
+  group_by(hour_nem) %>%
+  summarise(mean_demand = mean(TOTALDEMAND, na.rm = TRUE), .groups = "drop")
+
+ggplot(hour_demand, aes(x = hour_nem, y = mean_demand)) +
+  geom_line() +
+  geom_point() +
+  scale_x_continuous(breaks = 0:23) +
+  labs(
+    title = "Average Electricity Demand by NEM Hour",
+    x = "NEM hour",
+    y = "Average electricity demand (MW)"
+  ) +
+  theme_minimal()
+```
+
+## Average demand by month
+
+```{r}
+month_demand <- data_new %>%
+  filter(year >= 2011) %>%
+  group_by(month) %>%
+  summarise(mean_demand = mean(TOTALDEMAND, na.rm = TRUE), .groups = "drop")
+
+ggplot(month_demand, aes(x = month, y = mean_demand)) +
+  geom_line() +
+  geom_point() +
+  scale_x_continuous(breaks = 1:12) +
+  labs(
+    title = "Average Electricity Demand by Month",
+    x = "Month",
+    y = "Average electricity demand (MW)"
+  ) +
+  theme_minimal()
+```
+
+# 4. Prepare hourly modelling data
+
+- Sort the rows chronologically before creating demand lags. The target is hourly `TOTALDEMAND`. The training period is 2011–2024 and the test period is 2025–2026.
+
+```{r}
+required_columns <- c(
+  "time_utc", "year", "month", "hour_nem", "dayofweek", "weekend",
+  "TOTALDEMAND", "temperature_2m", "apparent_temperature",
+  "relative_humidity_2m", "dew_point_2m", "precipitation",
+  "cloud_cover", "wind_speed_10m", "shortwave_radiation",
+  "rain_flag", "log_precipitation",
+  "Rated_Power_Output for all suburbs in kW"
+)
+
+missing_columns <- setdiff(required_columns, names(data_new))
+if (length(missing_columns) > 0) {
+  stop(paste("Required columns missing from the CSV:", paste(missing_columns, collapse = ", ")))
+}
+
+hourly_data <- data_new %>%
+  mutate(timestamp_utc = as.POSIXct(time_utc, tz = "UTC")) %>%
+  arrange(timestamp_utc) %>%
+  mutate(
+    # Create lags before filtering so early-2011 rows can use late-2010 history.
+    demand_lag_1 = lag(TOTALDEMAND, 1),
+    demand_lag_2 = lag(TOTALDEMAND, 2),
+    demand_lag_24 = lag(TOTALDEMAND, 24),
+    demand_lag_48 = lag(TOTALDEMAND, 48),
+    demand_lag_168 = lag(TOTALDEMAND, 168),
+    hour_sin = sin(2 * pi * hour_nem / 24),
+    hour_cos = cos(2 * pi * hour_nem / 24),
+    month_sin = sin(2 * pi * month / 12),
+    month_cos = cos(2 * pi * month / 12)
+  ) %>%
+  filter(year >= 2011)
+
+cat("Hourly data dimensions:", nrow(hourly_data), "rows x", ncol(hourly_data), "columns\n")
+cat("First timestamp (UTC):", as.character(min(hourly_data$timestamp_utc, na.rm = TRUE)), "\n")
+cat("Last timestamp (UTC):", as.character(max(hourly_data$timestamp_utc, na.rm = TRUE)), "\n")
+```
+
+## Define the two feature sets
+
+The no-lag model includes non-lag predictors, plus the requested cyclical time features. The with-lag model adds five demand lags.
+
+```{r}
+base_features <- c(
+  "Rated_Power_Output for all suburbs in kW",
+  "hour_nem",
+  "month",
+  "dayofweek",
+  "temperature_2m",
+  "apparent_temperature",
+  "relative_humidity_2m",
+  "dew_point_2m",
+  "precipitation",
+  "cloud_cover",
+  "wind_speed_10m",
+  "shortwave_radiation",
+  "year",
+  "weekend",
+  "rain_flag",
+  "log_precipitation",
+  "hour_sin",
+  "hour_cos",
+  "month_sin",
+  "month_cos"
+)
+
+lag_features <- c(
+  "demand_lag_1",
+  "demand_lag_2",
+  "demand_lag_24",
+  "demand_lag_48",
+  "demand_lag_168"
+)
+
+all_features <- c(base_features, lag_features)
+
+
+train_all <- hourly_data %>%
+  filter(year >= 2011, year <= 2024)
+
+test_all <- hourly_data %>%
+  filter(year >= 2025, year <= 2026)
+
+# Both models are evaluated on the same rows. Because the no-lag model does
+# not need lags, we restrict both models to rows complete for all features.
+complete_columns <- c("TOTALDEMAND", all_features)
+
+train_data <- train_all %>%
+  filter(if_all(all_of(complete_columns), ~ !is.na(.x)))
+
+test_data <- test_all %>%
+  filter(if_all(all_of(complete_columns), ~ !is.na(.x)))
+
+cat("Training rows before optional sampling:", nrow(train_data), "\n")
+cat("Testing rows:", nrow(test_data), "\n")
+cat("Training years:", min(train_data$year), "to", max(train_data$year), "\n")
+cat("Testing years:", min(test_data$year), "to", max(test_data$year), "\n")
+cat("Missing values in model columns (train):",
+    sum(is.na(train_data[, complete_columns])), "\n")
+cat("Missing values in model columns (test):",
+    sum(is.na(test_data[, complete_columns])), "\n")
+```
+
+# 5. SVR training sample
+
+```{r}
+MAX_TRAIN_ROWS <- 20000
+
+if (is.finite(MAX_TRAIN_ROWS) && nrow(train_data) > MAX_TRAIN_ROWS) {
+  selected_rows <- sort(sample(
+    seq_len(nrow(train_data)),
+    size = MAX_TRAIN_ROWS,
+    replace = FALSE
+  ))
+  train_model <- train_data[selected_rows, ]
+} else {
+  train_model <- train_data
+}
+
+cat("Rows used to fit each SVR model:", nrow(train_model), "\n")
+cat("Rows used for testing each model:", nrow(test_data), "\n")
+```
+
+# 6. Build matrices
+
+The target remains hourly `TOTALDEMAND`.
+
+```{r}
+x_train_no_lags <- as.matrix(train_model[, base_features])
+x_test_no_lags <- as.matrix(test_data[, base_features])
+
+x_train_with_lags <- as.matrix(train_model[, all_features])
+x_test_with_lags <- as.matrix(test_data[, all_features])
+
+y_train <- as.numeric(train_model$TOTALDEMAND)
+y_test <- as.numeric(test_data$TOTALDEMAND)
+
+cat("No-lag training matrix:", paste(dim(x_train_no_lags), collapse = " x "), "\n")
+cat("No-lag test matrix:", paste(dim(x_test_no_lags), collapse = " x "), "\n")
+cat("With-lag training matrix:", paste(dim(x_train_with_lags), collapse = " x "), "\n")
+cat("With-lag test matrix:", paste(dim(x_test_with_lags), collapse = " x "), "\n")
+
+stopifnot(
+  sum(is.na(x_train_no_lags)) == 0,
+  sum(is.na(x_test_no_lags)) == 0,
+  sum(is.na(x_train_with_lags)) == 0,
+  sum(is.na(x_test_with_lags)) == 0,
+  sum(is.na(y_train)) == 0,
+  sum(is.na(y_test)) == 0
+)
+```
+
+# 7. Fit the two SVR models
+
+```{r}
+svr_no_lags <- e1071::svm(
+  x = x_train_no_lags,
+  y = y_train,
+  type = "eps-regression",
+  kernel = "radial",
+  scale = TRUE,
+  cost = 10,
+  gamma = 0.03,
+  epsilon = 1
+)
+
+svr_no_lags
+```
+
+```{r}
+svr_with_lags <- e1071::svm(
+  x = x_train_with_lags,
+  y = y_train,
+  type = "eps-regression",
+  kernel = "radial",
+  scale = TRUE,
+  cost = 10,
+  gamma = 0.03,
+  epsilon = 1
+)
+
+svr_with_lags
+```
+
+# 8. Evaluate both models on the same test period
+
+```{r}
+pred_no_lags <- predict(svr_no_lags, x_test_no_lags)
+pred_with_lags <- predict(svr_with_lags, x_test_with_lags)
+
+calculate_metrics <- function(actual, predicted) {
+  tibble(
+    RMSE = sqrt(mean((actual - predicted)^2)),
+    MAE = mean(abs(actual - predicted)),
+    R_squared = 1 - sum((actual - predicted)^2) /
+      sum((actual - mean(actual))^2)
+  )
+}
+
+metrics_no_lags <- calculate_metrics(y_test, pred_no_lags) %>%
+  mutate(Model = "SVR without demand lags")
+
+metrics_with_lags <- calculate_metrics(y_test, pred_with_lags) %>%
+  mutate(Model = "SVR with demand lags")
+
+svr_comparison <- bind_rows(metrics_no_lags, metrics_with_lags) %>%
+  select(Model, RMSE, MAE, R_squared)
+
+svr_comparison
+```
+
+## Actual versus predicted demand
+
+```{r}
+prediction_plot_data <- bind_rows(
+  tibble(Actual = y_test, Predicted = as.numeric(pred_no_lags),
+         Model = "Without demand lags"),
+  tibble(Actual = y_test, Predicted = as.numeric(pred_with_lags),
+         Model = "With demand lags")
+)
+
+ggplot(prediction_plot_data, aes(x = Actual, y = Predicted)) +
+  geom_point(alpha = 0.2) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  facet_wrap(~ Model) +
+  labs(
+    title = "Actual versus Predicted Hourly Electricity Demand",
+    x = "Actual demand (MW)",
+    y = "Predicted demand (MW)"
+  ) +
+  theme_minimal()
+```
+
+## Compare the errors over time
+
+```{r}
+error_plot_data <- bind_rows(
+  tibble(timestamp = test_data$timestamp_utc,
+         Absolute_Error = abs(y_test - pred_no_lags),
+         Model = "Without demand lags"),
+  tibble(timestamp = test_data$timestamp_utc,
+         Absolute_Error = abs(y_test - pred_with_lags),
+         Model = "With demand lags")
+)
+
+ggplot(error_plot_data, aes(x = timestamp, y = Absolute_Error)) +
+  geom_line(alpha = 0.4) +
+  facet_wrap(~ Model, ncol = 1) +
+  labs(
+    title = "Absolute Prediction Error Over the Test Period",
+    x = "Time (UTC)",
+    y = "Absolute error (MW)"
+  ) +
+  theme_minimal()
+```
+
+# 9. Interpretation
+
+The table compares both SVR models using the same test observations and the same metrics:
+
+- **RMSE** penalises larger prediction errors more heavily.
+- **MAE** gives the average absolute prediction error in MW.
+- **R²** measures how much variation in test demand is explained by the predictions; higher is better.
+
+If the model with demand lags performs better, that suggests recent and recurring demand patterns provide substantial forecasting information. It does not mean weather and calendar variables are unimportant: the lagged demand features may contain information about conditions and routines that also affect demand.
