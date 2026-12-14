@@ -1,3 +1,5 @@
+For the full paper read "Electricity Forecasting Full Paper.pdf" on the main branch. 
+
 ### Summary 
 
 #### Introduction and Literature Review: 
