@@ -1,4 +1,4 @@
-For the full paper read "Electricity Forecasting Full Paper.pdf" on the main branch. 
+For the full paper read "Electricity Forecasting Full Paper.pdf" on the main branch or use this link https://docs.google.com/document/d/12QTVQ_sm8MieKW5UHPuyGSd5a8vsEhoJExL_0TKyK8s/edit?usp=sharing
 
 ### Summary 
 
